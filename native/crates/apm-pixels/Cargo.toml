@@ -1,0 +1,6 @@
+[package]
+name = "apm-pixels"
+description = "AWS Profile Manager 2.0 background video pixel loops (built at opt-level 3)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

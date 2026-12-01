@@ -146,6 +146,9 @@ pub struct AppModel {
     pub glass_lock: bool,
     /// Mean luminance of the video on screen (0–1), for translucent surfaces' opacity.
     pub glass_luminance: f32,
+    /// A smaller copy of a large background video is being made (set by the shell, shown in
+    /// Settings): the video shows its first frame until then.
+    pub video_preparing: bool,
     /// The blur slider's value while it is being dragged (saved on release), for live feedback.
     pub blur_preview: Option<f32>,
     pub(crate) onboarding_started: bool,
@@ -197,6 +200,7 @@ impl AppModel {
             glass: false,
             glass_lock: false,
             glass_luminance: 0.0,
+            video_preparing: false,
             blur_preview: None,
             onboarding_started: false,
             changelog_checked: false,

@@ -426,8 +426,8 @@ thread, low-latency mode, video stream only, loops by seeking to 0 at end of str
 software decode, the decoder's NV12 box-scaled and converted on the CPU straight to the size it is
 drawn at (behind the app it is blurred, so it is decoded at 1/(blur/2) of the window and blurred
 there with two box passes: 236×132 for a 1280×800 window at the default 12 px; ~1.6 ms a frame).
-Above 720p: DXVA hardware decode with the video processor on the GPU, reading back only the
-window-sized RGB32 frame. At most 30 frames a second; paused while the window is hidden or
+Above 720p: played from a 720p copy (below; until 2026-11-30 DXVA hardware decode, which is
+what blew up on integrated GPUs). At most 30 frames a second; paused while the window is hidden or
 minimized (GPUI's window-visibility callback), stopped when the scope does not show it, decoder
 released with the window. Each frame is a new `RenderImage` (GPUI cannot update a texture in
 place); frames are capped at 1024 px a side so they share GPUI's 1024² atlas texture instead of
@@ -445,8 +445,8 @@ creating one per frame. Measured (NVIDIA, 30 fps H.264, working set; window open
 | Minimized | unchanged | unchanged | 1–2% |
 | Window closed | 3–4 MB | 2–3 MB | 0.2–0.6% |
 
-So the 720p default stays within the window-open budget + 30 MB (80 + 30); 1080p and above use
-the GPU and exceed it by ~13 MB. Commit (private bytes) returns to the no-video level after closing,
+So the 720p default stays within the window-open budget + 30 MB (80 + 30); 1080p and above used
+the GPU and exceeded it by ~13 MB (they now play a 720p copy, below). Commit (private bytes) returns to the no-video level after closing,
 except after the sharp sign-in background: ~20 MB stays committed but not resident (most likely
 the GPU driver keeping upload buffers for the larger frames; Task Manager shows 2–3 MB).
 
@@ -459,6 +459,46 @@ solid, as in 1.x. The sign-in card over the sharp video is a tint without blur.
 What did not help: NV12 readback from DXVA (more memory and CPU than letting the GPU scale), the
 video processor in software (+8 MB), limiting decoder threads (no change). Low-latency mode was the
 big win (−20 MB hardware, −70 MB software).
+
+**Large videos: a 720p copy (2026-11-30).** On a work laptop with an integrated GPU, opening the
+window from the tray with a 4K background took the process to 1.0–1.7 GB before it settled. DXVA
+surfaces on an integrated GPU are system RAM charged to the process, and the decoder was opened
+three times at start-up (size probe, first frame, playback). The table above was measured on an
+NVIDIA card, where they live in VRAM and none of this shows.
+
+- Hardware decode is now opt-in only (`APM_VIDEO_HW=1`); every video decodes in software.
+- A video over 1280×736 is played from a copy: ≤ 720p (same pixel count, same aspect, never
+  upscaled), ≤ 30 fps, H.264 at 2.5 Mbit/s, no audio, made once with Media Foundation's sink writer in
+  `<app data>/background-cache/{stem}-{size}-{mtime}.mp4`. The name follows the file, so replacing
+  the video makes a new copy; choosing another video or removing it deletes the folder. The setting
+  still names the original, so `settings.json` and 1.x are unchanged. `APM_VIDEO_PROXY=0` plays
+  the original instead.
+- While the copy is made, the original's first frame is shown as a still (the app looks right at
+  once), and Settings says "Getting the video ready to play smoothly". The original is not played
+  meanwhile; that would be the very decode the copy avoids. Written to `.part` and renamed when
+  complete, so a quit or crash mid-copy leaves nothing that looks finished. If the copy fails the
+  original plays (software decode) and the reason goes to stderr.
+- The decoder is opened once per start (the open reader is handed on to playback).
+- The copy scales the decoder's NV12 on the CPU (the playback box filter, exact 2:1 and 3:1 fast
+  paths) rather than with the video processor, and the sink writer runs in low-latency mode,
+  which stops the encoder queueing 4K frames (−250 MB).
+- The pixel loops (NV12 convert, blur, luminance, the copy's scaler) live in their own crate,
+  `apm-pixels`, built at `opt-level = 3` while the rest of release stays at `"s"`: they need loop
+  vectorisation. 4K → 720p scaling is 5.7 ms a frame at `"s"`, 1.0 ms at 3 without LTO, and 3.1 ms
+  in the LTO release build (LTO vectorises at link time, at the crate-wide `"s"`). The crate costs
+  2.5 KB of exe; all of `apm-ui` at 3 cost 2.6 MB.
+
+Measured with a 3840×2160, 30 fps, 92 s H.264 file, release build unless noted (private bytes;
+NVIDIA desktop, so the hardware row understates an integrated GPU):
+
+| Case | Private bytes | Time |
+|------|--------------:|-----:|
+| Before: 4K, DXVA hardware | ~300 MB (398 MB peak) | — |
+| Before: 4K, software | ~183 MB | — |
+| Making the copy, video processor scaling, encoder not low-latency (fastrel) | ~563 MB | — |
+| Making the copy, video processor scaling, low-latency (fastrel) | ~313 MB | 19 s |
+| Making the copy, as built | ~276 MB (~350 MB in the first 2 s) | 28 s (19 decoding, 8.5 scaling), 27 MB file |
+| Playing the copy | ~117 MB | decode 1.1 ms + convert/blur 0.86 ms a frame |
 
 Other findings: GPUI's first **debug** build stalled (> 30 min) while release builds take ~3–4 min, so
 use release (or `opt-level = 1` dev) builds; one transient rustc crash (access violation) was cured by

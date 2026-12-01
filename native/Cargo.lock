@@ -251,6 +251,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "apm-pixels"
+version = "2.0.0-beta.4"
+
+[[package]]
 name = "apm-release"
 version = "2.0.0-beta.4"
 dependencies = [
@@ -271,6 +275,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "apm-core",
+ "apm-pixels",
  "base64 0.22.1",
  "chrono",
  "futures",

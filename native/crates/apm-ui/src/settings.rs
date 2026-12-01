@@ -1550,6 +1550,9 @@ impl SettingsView {
                     p,
                 )
                 .when(video_name.is_empty(), |d| d.child(hint("No video chosen", p)))
+                .when(!video_name.is_empty() && self.model.read(cx).video_preparing, |d| {
+                    d.child(hint("Getting the video ready to play smoothly. It starts moving in a moment.", p))
+                })
                 .children(message("background-msg", self.msgs.get("background"), p)),
             )
             .child(field("Where it applies", scopes, None, p))

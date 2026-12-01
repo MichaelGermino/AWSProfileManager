@@ -134,6 +134,11 @@ impl Render for Shell {
         // sign-in screen, as in 1.x, where it is the background itself.
         let on_lock = self.lock.is_some();
         let (video_path, scope, blur) = self.model.read(cx).background();
+        let cache_dir = self.model.read(cx).bridge.core().cfg.paths.app_data.join(crate::video::CACHE_DIR);
+        if video_path.is_none() && self.video_file.take().is_some() {
+            // The video was removed: its smaller copy goes too.
+            crate::video::forget_cache(&cache_dir);
+        }
         let video_path = video_path.filter(|path| {
             if self.video_file.as_ref().map(|(p, _)| p != path).unwrap_or(true) {
                 self.video_file = Some((path.clone(), path.exists()));
@@ -148,17 +153,19 @@ impl Render for Shell {
         let viewport = window.viewport_size();
         let request = video_path.filter(|_| wants_video).map(|path| VideoRequest {
             path,
+            cache_dir,
             width: f32::from(viewport.width),
             height: f32::from(viewport.height),
             blur: if on_lock { 0.0 } else { blur },
         });
         let visible = self.window_visible;
-        let (frame, luminance) = self.video.update(cx, |v, cx| {
+        let (frame, luminance, preparing) = self.video.update(cx, |v, cx| {
             v.sync(request, visible, window, cx);
-            (v.frame(), v.luminance().unwrap_or(0.0))
+            (v.frame(), v.luminance().unwrap_or(0.0), v.preparing())
         });
         let frame = frame.filter(|_| wants_video);
         self.model.update(cx, |m, _| {
+            m.video_preparing = preparing;
             m.glass = frame.is_some() && !on_lock;
             m.glass_lock = frame.is_some() && on_lock;
             m.glass_luminance = luminance;

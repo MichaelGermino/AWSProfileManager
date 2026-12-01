@@ -5,13 +5,14 @@
 //!
 //! Cost is kept down by doing as little per frame as possible:
 //! - frames are produced at (about) the size they are drawn, never larger than the video, and at
-//!   most `MAX_FRAME` a side (see `mf.rs` for how: CPU scaling of the decoder's NV12 for software
-//!   decode, the GPU video processor for hardware decode);
+//!   most `MAX_FRAME` a side (see `mf.rs`: the decoder's NV12 scaled on the CPU, by `apm-pixels`);
 //! - behind the app (scope "app") the video is blurred, so it is decoded much smaller than the
 //!   window and blurred on the CPU at that size, which is cheap; GPUI's linear sampling scales it up;
 //! - at most 30 frames a second are shown (fewer if the video has fewer), paced by timestamp;
 //! - nothing is decoded while the window is hidden or minimized, or while the video is not on
-//!   screen, and the decoder is released when the window closes (the entity is dropped with it).
+//!   screen, and the decoder is released when the window closes (the entity is dropped with it);
+//! - a video larger than 720p is played from a ≤720p copy made once in the background
+//!   ([`proxy_path`]); the original's first frame is shown as a still until the copy is ready.
 //!
 //! Playback loops on end of stream rather than at the duration in the file header, so a fragmented
 //! MP4 whose header declares a shorter duration plays to the end (a 1.x bug).
@@ -39,6 +40,10 @@ use gpui::{div, img, prelude::*, Context, ObjectFit, RenderImage, Task, Window};
 #[cfg(windows)]
 mod mf;
 
+// The per-frame pixel loops live in `apm-pixels` so they can be built at opt-level 3.
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub(crate) use apm_pixels::{blur_bgra, mean_luminance, nv12_scale, nv12_to_bgra, Nv12};
+
 /// 1.x `DEFAULT_BACKGROUND_BLUR` / `MIN_` / `MAX_`: low enough that the video still visibly
 /// moves, high enough that text stays comfortable.
 pub const DEFAULT_BLUR: f32 = 12.0;
@@ -48,10 +53,55 @@ pub const MAX_BLUR: f32 = 40.0;
 /// Largest decoded frame side, in pixels (see [`Params::output_size`]).
 pub const MAX_FRAME: u32 = 1024;
 
+/// Where the smaller copies of large videos are kept, under the app-data directory. 2.0's alone:
+/// settings keep pointing at the original, so 1.x (and a cleared cache) still play it.
+pub const CACHE_DIR: &str = "background-cache";
+
+/// Videos with more pixels a frame than this (720p, with room for padded rows) play from a copy.
+const PROXY_ABOVE_PIXELS: u64 = 1280 * 736;
+
+/// The copy's pixels per frame: 720p's.
+const PROXY_PIXELS: f64 = 1280.0 * 720.0;
+
+/// Whether a `w` × `h` video plays from a smaller copy.
+pub(crate) fn needs_proxy(w: u32, h: u32) -> bool {
+    u64::from(w) * u64::from(h) > PROXY_ABOVE_PIXELS
+}
+
+/// The copy's frame size for a `w` × `h` video: 720p's pixel count (so a portrait video keeps its
+/// height), same aspect, even dimensions, never larger than the video.
+pub(crate) fn proxy_size(w: u32, h: u32) -> (u32, u32) {
+    let s = (PROXY_PIXELS / (f64::from(w.max(1)) * f64::from(h.max(1)))).sqrt().min(1.0);
+    let even = |v: f64| ((v.floor() as u32) & !1).max(2);
+    (even(f64::from(w) * s), even(f64::from(h) * s))
+}
+
+/// Where the copy of `source` lives. The name carries the source's size and modification time, so
+/// a changed file gets a new copy; `None` when the source cannot be read.
+pub(crate) fn proxy_path(source: &Path, cache_dir: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(source).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let stem: String =
+        source.file_stem()?.to_string_lossy().chars().take(64).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    Some(cache_dir.join(format!("{stem}-{}-{modified}.mp4", meta.len())))
+}
+
+/// Delete every copy (the video was removed, or a new copy is about to be made). Best effort: a
+/// file still open by a closing decoder is left for next time.
+pub fn forget_cache(cache_dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// What to play and how. Sizes are in logical pixels of the area the video covers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoRequest {
     pub path: PathBuf,
+    /// Where a smaller copy of a large video is kept ([`CACHE_DIR`] under app data).
+    pub cache_dir: PathBuf,
     pub width: f32,
     pub height: f32,
     /// Blur radius in logical pixels (CSS `blur()`, i.e. a Gaussian standard deviation). 0 = sharp.
@@ -166,6 +216,11 @@ impl Control {
     pub fn stopped(&self) -> bool {
         self.state.lock().unwrap().stop
     }
+
+    /// The current output settings, without waiting.
+    pub fn params(&self) -> Params {
+        self.state.lock().unwrap().params
+    }
 }
 
 pub(crate) enum Msg {
@@ -173,6 +228,8 @@ pub(crate) enum Msg {
     Frame(Arc<RenderImage>, f32),
     /// The file could not be opened or decoded; it is not retried until it changes.
     Failed(String),
+    /// A smaller copy of a large video is being made (true) or is done (false).
+    Preparing(bool),
 }
 
 /// Wrap decoded BGRA pixels (alpha already 255) for GPUI. `RenderImage` stores BGRA, so the
@@ -182,224 +239,18 @@ pub(crate) fn render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc
     Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)])))
 }
 
-/// One decoded NV12 frame (the decoders' native output): a Y plane and an interleaved UV plane at
-/// half resolution, both `pitch` bytes per row.
-pub(crate) struct Nv12<'a> {
-    pub y: &'a [u8],
-    pub uv: &'a [u8],
-    pub pitch: usize,
-    /// Visible size (the decoded surface can be taller, e.g. 1088 for 1080p).
-    pub width: usize,
-    pub height: usize,
-    /// BT.709 (HD) rather than BT.601 (SD) colour.
-    pub bt709: bool,
-    /// 0–255 levels rather than video's 16–235.
-    pub full_range: bool,
-}
-
-/// Convert NV12 to BGRA (alpha 255) at `ow` × `oh`, averaging each output pixel's block of source
-/// pixels (a box filter, so downscaling does not alias). Doing this on the CPU is cheap because
-/// the output is small: the work is one pass over the source, and it replaces Media Foundation's
-/// video processor, which measured ~8 MB of extra buffers.
-pub(crate) fn nv12_to_bgra(src: &Nv12, ow: usize, oh: usize, out: &mut Vec<u8>) {
-    out.clear();
-    out.resize(ow * oh * 4, 0);
-    // (Y scale, R←V, G←U, G←V, B←U) in 1/256 units.
-    let (ys, rv, gu, gv, bu, y0) = match (src.bt709, src.full_range) {
-        (true, false) => (298, 459, -55, -136, 541, 16),
-        (false, false) => (298, 409, -100, -208, 516, 16),
-        (true, true) => (256, 403, -48, -120, 475, 0),
-        (false, true) => (256, 359, -88, -183, 454, 0),
-    };
-    let to_bgra = |y: i32, u: i32, v: i32, px: &mut [u8]| {
-        let c = ys * (y - y0);
-        let (d, e) = (u - 128, v - 128);
-        px[0] = ((c + bu * d + 128) >> 8).clamp(0, 255) as u8;
-        px[1] = ((c + gu * d + gv * e + 128) >> 8).clamp(0, 255) as u8;
-        px[2] = ((c + rv * e + 128) >> 8).clamp(0, 255) as u8;
-        px[3] = 255;
-    };
-    let (w, h, pitch) = (src.width, src.height, src.pitch);
-    if ow == w && oh == h {
-        // 1:1 (a sharp background no larger than MAX_FRAME): straight conversion.
-        for (row, line) in out.chunks_exact_mut(ow * 4).enumerate() {
-            let yrow = &src.y[row * pitch..row * pitch + w];
-            let uvrow = &src.uv[(row / 2) * pitch..(row / 2) * pitch + (w / 2) * 2];
-            for (x, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let c = (x / 2) * 2;
-                let (u, v) = if c + 1 < uvrow.len() { (uvrow[c] as i32, uvrow[c + 1] as i32) } else { (128, 128) };
-                to_bgra(yrow[x] as i32, u, v, px);
-            }
-        }
-        return;
-    }
-    // Source span [a, b) for each output column / row.
-    let spans = |n_out: usize, n_in: usize| -> Vec<(usize, usize)> {
-        (0..n_out)
-            .map(|o| {
-                let a = o * n_in / n_out;
-                let b = ((o + 1) * n_in / n_out).max(a + 1).min(n_in);
-                (a, b)
-            })
-            .collect()
-    };
-    let xs = spans(ow, w);
-    let ys_ = spans(oh, h);
-    let cw = w / 2;
-    let ch = h.div_ceil(2);
-    // Chroma spans: the half-resolution samples under each output pixel.
-    let cxs: Vec<(usize, usize)> = xs.iter().map(|&(a, b)| (a / 2, b.div_ceil(2).min(cw).max(a / 2 + 1).min(cw.max(1)))).collect();
-    // Column sums over the current block of source rows: one sequential, vectorisable pass per
-    // source row, then a short horizontal sum per output pixel.
-    let mut ycol = vec![0u32; w];
-    let mut ucol = vec![0u32; cw.max(1)];
-    let mut vcol = vec![0u32; cw.max(1)];
-    for (oy, &(ya, yb)) in ys_.iter().enumerate() {
-        ycol.iter_mut().for_each(|v| *v = 0);
-        for row in ya..yb {
-            for (acc, &v) in ycol.iter_mut().zip(&src.y[row * pitch..row * pitch + w]) {
-                *acc += v as u32;
-            }
-        }
-        let (ca, cb) = (ya / 2, yb.div_ceil(2).min(ch).max(ya / 2 + 1));
-        ucol.iter_mut().for_each(|v| *v = 0);
-        vcol.iter_mut().for_each(|v| *v = 0);
-        for row in ca..cb {
-            let line = &src.uv[row * pitch..row * pitch + cw * 2];
-            for (c, pair) in line.as_chunks::<2>().0.iter().enumerate() {
-                ucol[c] += pair[0] as u32;
-                vcol[c] += pair[1] as u32;
-            }
-        }
-        let (rows, crows) = ((yb - ya) as u32, (cb - ca) as u32);
-        let line = &mut out[oy * ow * 4..(oy + 1) * ow * 4];
-        for (ox, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let (xa, xb) = xs[ox];
-            let n = rows * (xb - xa) as u32;
-            let ysum: u32 = ycol[xa..xb].iter().sum();
-            let (cxa, cxb) = cxs[ox];
-            let (u, v) = if cw > 0 && cxb > cxa {
-                let cn = crows * (cxb - cxa) as u32;
-                let us: u32 = ucol[cxa..cxb].iter().sum();
-                let vs: u32 = vcol[cxa..cxb].iter().sum();
-                (((us + cn / 2) / cn) as i32, ((vs + cn / 2) / cn) as i32)
-            } else {
-                (128, 128)
-            };
-            to_bgra(((ysum + n / 2) / n) as i32, u, v, px);
-        }
-    }
-}
-
-/// Mean relative luminance (linear light, Rec. 709 weights) of a BGRA frame, sampled sparsely.
-pub(crate) fn mean_luminance(px: &[u8]) -> f32 {
-    static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    let table = LINEAR.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)));
-    let lin = |v: u8| table[v as usize];
-    let (mut sum, mut n) = (0.0f32, 0u32);
-    for c in px.as_chunks::<4>().0.iter().step_by(7) {
-        sum += 0.0722 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.2126 * lin(c[2]);
-        n += 1;
-    }
-    if n == 0 {
-        0.0
-    } else {
-        sum / n as f32
-    }
-}
-
-/// Approximate a Gaussian blur of standard deviation `sigma` (pixels) with two box blurs (a tent
-/// filter; plenty for a background), separably, in place. `scratch` is reused between frames.
-pub(crate) fn blur_bgra(px: &mut [u8], w: usize, h: usize, sigma: f32, scratch: &mut Vec<u8>) {
-    if sigma < 0.5 || w < 2 || h < 2 {
-        return;
-    }
-    // Two passes of width `2r+1` have variance 2·((2r+1)²−1)/12.
-    let width = (6.0 * sigma * sigma + 1.0).sqrt();
-    let r = (((width - 1.0) / 2.0).round() as usize).max(1);
-    scratch.resize(px.len(), 0);
-    let mut sums = Vec::new();
-    for _ in 0..2 {
-        box_pass(px, scratch, w, h, r, 4, w * 4); // along rows
-        box_columns(scratch, px, w, h, r, &mut sums); // down columns
-    }
-}
-
-/// The vertical box blur, a whole row at a time (a running sum per byte of the row), so memory is
-/// walked in order. Reads `src`, writes `dst` (alpha set to 255).
-fn box_columns(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, sums: &mut Vec<u32>) {
-    let stride = w * 4;
-    let div = (2 * r + 1) as u32;
-    let mul = ((1u32 << 16) + div / 2) / div;
-    let row = |y: usize| &src[y * stride..(y + 1) * stride];
-    sums.clear();
-    sums.resize(stride, 0);
-    for i in 0..=2 * r {
-        for (s, &v) in sums.iter_mut().zip(row(i.saturating_sub(r).min(h - 1))) {
-            *s += v as u32;
-        }
-    }
-    for y in 0..h {
-        for (d, &s) in dst[y * stride..(y + 1) * stride].iter_mut().zip(sums.iter()) {
-            *d = ((s * mul + (1 << 15)) >> 16) as u8;
-        }
-        let (add, sub) = (row((y + r + 1).min(h - 1)), row(y.saturating_sub(r)));
-        for ((s, &a), &b) in sums.iter_mut().zip(add).zip(sub) {
-            *s = *s + a as u32 - b as u32;
-        }
-    }
-    for px in dst.as_chunks_mut::<4>().0 {
-        px[3] = 255;
-    }
-}
-
-/// One box blur along lines: `n` samples per line, `lines` lines; `step` bytes between samples,
-/// `line_step` bytes between lines. Edges clamp. Reads `src`, writes `dst` (alpha set to 255).
-fn box_pass(src: &[u8], dst: &mut [u8], n: usize, lines: usize, r: usize, step: usize, line_step: usize) {
-    // Division by the window width as a multiply and shift.
-    let div = (2 * r + 1) as u32;
-    let mul = ((1u32 << 16) + div / 2) / div;
-    let last = n - 1;
-    for line in 0..lines {
-        let base = line * line_step;
-        let px = |i: usize| -> [u32; 3] {
-            let o = base + i * step;
-            [src[o] as u32, src[o + 1] as u32, src[o + 2] as u32]
-        };
-        let mut sum = [0u32; 3];
-        for i in 0..=2 * r {
-            let p = px(i.saturating_sub(r).min(last));
-            for c in 0..3 {
-                sum[c] += p[c];
-            }
-        }
-        for i in 0..n {
-            let o = base + i * step;
-            dst[o] = ((sum[0] * mul + (1 << 15)) >> 16) as u8;
-            dst[o + 1] = ((sum[1] * mul + (1 << 15)) >> 16) as u8;
-            dst[o + 2] = ((sum[2] * mul + (1 << 15)) >> 16) as u8;
-            dst[o + 3] = 255;
-            let add = px((i + r + 1).min(last));
-            let sub = px(i.saturating_sub(r));
-            for c in 0..3 {
-                sum[c] = sum[c] + add[c] - sub[c];
-            }
-        }
-    }
-}
-
 /// Start decoding on a new thread. Frames and failures arrive on the returned channel.
-fn spawn_decoder(path: &Path, ctl: Arc<Control>) -> mpsc::Receiver<Msg> {
+fn spawn_decoder(path: &Path, cache_dir: &Path, ctl: Arc<Control>) -> mpsc::Receiver<Msg> {
     let (tx, rx) = mpsc::channel(1);
     #[cfg(windows)]
     {
-        let path = path.to_path_buf();
-        let _ = std::thread::Builder::new().name("background-video".into()).spawn(move || mf::run(path, ctl, tx));
+        let (path, cache_dir) = (path.to_path_buf(), cache_dir.to_path_buf());
+        let _ = std::thread::Builder::new().name("background-video".into()).spawn(move || mf::run(path, cache_dir, ctl, tx));
     }
     #[cfg(not(windows))]
     {
         // macOS (AVFoundation) comes with the Mac pass; until then the plain background is used.
-        let _ = (path, ctl);
+        let _ = (path, cache_dir, ctl);
         let mut tx = tx;
         let _ = tx.try_send(Msg::Failed("Background video is not supported on this platform yet.".into()));
     }
@@ -429,6 +280,8 @@ pub struct BackgroundVideo {
     frames: u64,
     luminance: Option<f32>,
     debug_mark: Option<Instant>,
+    /// A smaller copy is being made (a still frame is shown meanwhile).
+    preparing: bool,
 }
 
 impl Default for BackgroundVideo {
@@ -439,7 +292,12 @@ impl Default for BackgroundVideo {
 
 impl BackgroundVideo {
     pub fn new() -> Self {
-        BackgroundVideo { player: None, current: None, failed: None, frames: 0, luminance: None, debug_mark: None }
+        BackgroundVideo { player: None, current: None, failed: None, frames: 0, luminance: None, debug_mark: None, preparing: false }
+    }
+
+    /// A smaller copy of the video is being made; it starts moving when that is done.
+    pub fn preparing(&self) -> bool {
+        self.preparing
     }
 
     /// The frame on screen now.
@@ -468,7 +326,7 @@ impl BackgroundVideo {
             self.player = None;
             self.clear(window);
             let ctl = Arc::new(Control::new(params, !visible));
-            let mut rx = spawn_decoder(&want.path, ctl.clone());
+            let mut rx = spawn_decoder(&want.path, &want.cache_dir, ctl.clone());
             let path = want.path.clone();
             let task = cx.spawn_in(window, async move |this, cx| {
                 while let Some(msg) = rx.next().await {
@@ -479,6 +337,10 @@ impl BackgroundVideo {
                             this.failed = Some(path.clone());
                             this.player = None;
                             this.clear(window);
+                            cx.notify();
+                        }
+                        Msg::Preparing(on) => {
+                            this.preparing = on;
                             cx.notify();
                         }
                     });
@@ -539,6 +401,7 @@ impl BackgroundVideo {
             let _ = window.drop_image(old);
         }
         self.luminance = None;
+        self.preparing = false;
     }
 }
 
@@ -565,100 +428,43 @@ mod tests {
         assert!((blurred.residual_sigma() - 2.0).abs() < 1e-6);
     }
 
-    /// A flat NV12 frame of one colour.
-    fn flat_nv12(_w: usize, h: usize, pitch: usize, y: u8, u: u8, v: u8) -> (Vec<u8>, Vec<u8>) {
-        let yp = vec![y; pitch * h];
-        let mut uv = vec![0u8; pitch * h.div_ceil(2)];
-        for row in uv.chunks_exact_mut(pitch) {
-            for c in row.as_chunks_mut::<2>().0 {
-                c[0] = u;
-                c[1] = v;
-            }
-        }
-        (yp, uv)
+    #[test]
+    fn large_videos_get_a_720p_copy() {
+        assert!(!needs_proxy(1280, 720));
+        assert!(!needs_proxy(720, 1280), "portrait 720p has 720p's pixels");
+        assert!(!needs_proxy(960, 540));
+        assert!(needs_proxy(1920, 1080));
+        assert!(needs_proxy(3840, 2160));
+        assert_eq!(proxy_size(3840, 2160), (1280, 720));
+        assert_eq!(proxy_size(1920, 1080), (1280, 720));
+        assert_eq!(proxy_size(1080, 1920), (720, 1280));
+        // Odd aspect: even dimensions, at most 720p's pixels.
+        let (w, h) = proxy_size(2560, 1080);
+        assert!(w % 2 == 0 && h % 2 == 0 && (w as f64 * h as f64) <= PROXY_PIXELS, "{w}x{h}");
+        assert!(((w as f64 / h as f64) - 2560.0 / 1080.0).abs() < 0.01);
+        // Never upscaled.
+        assert_eq!(proxy_size(640, 360), (640, 360));
     }
 
     #[test]
-    fn nv12_converts_and_downscales() {
-        // Limited-range BT.709 white, black and a mid grey; pitch wider than the image.
-        for (y, expect) in [(235u8, 255u8), (16, 0), (126, 128)] {
-            let (yp, uv) = flat_nv12(64, 36, 80, y, 128, 128);
-            let src = Nv12 { y: &yp, uv: &uv, pitch: 80, width: 64, height: 36, bt709: true, full_range: false };
-            let mut out = Vec::new();
-            for (ow, oh) in [(64, 36), (16, 9), (7, 5)] {
-                nv12_to_bgra(&src, ow, oh, &mut out);
-                assert_eq!(out.len(), ow * oh * 4);
-                for px in out.chunks(4) {
-                    for c in 0..3 {
-                        assert!((px[c] as i32 - expect as i32).abs() <= 1, "y {y} -> {px:?} at {ow}x{oh}");
-                    }
-                    assert_eq!(px[3], 255);
-                }
-            }
-        }
-        // Pure red (BT.709 limited: Y 63, U 102, V 240) comes out red.
-        let (yp, uv) = flat_nv12(32, 18, 32, 63, 102, 240);
-        let src = Nv12 { y: &yp, uv: &uv, pitch: 32, width: 32, height: 18, bt709: true, full_range: false };
-        let mut out = Vec::new();
-        nv12_to_bgra(&src, 8, 4, &mut out);
-        assert!(out[2] > 240 && out[1] < 15 && out[0] < 15, "{:?}", &out[..4]);
-    }
-
-    #[test]
-    fn blur_keeps_flat_colour_and_alpha() {
-        let (w, h) = (16, 9);
-        let mut px: Vec<u8> = (0..w * h).flat_map(|_| [10u8, 20, 30, 0]).collect();
-        let mut scratch = Vec::new();
-        blur_bgra(&mut px, w, h, 3.0, &mut scratch);
-        assert!(px.chunks(4).all(|c| c == [10, 20, 30, 255]));
-    }
-
-    #[test]
-    fn blur_spreads_a_point() {
-        let (w, h) = (21, 21);
-        let mut px = vec![0u8; w * h * 4];
-        let mid = (10 * w + 10) * 4;
-        px[mid] = 255;
-        let mut scratch = Vec::new();
-        blur_bgra(&mut px, w, h, 2.0, &mut scratch);
-        assert!(px[mid] < 255 && px[mid] > 0);
-        assert!(px[mid + 4] > 0, "neighbour picks some up");
-    }
-}
-
-#[cfg(test)]
-mod bench {
-    use super::*;
-
-    /// `cargo test -p apm-ui --profile fastrel --lib video::bench -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn frame_costs() {
-        let (w, h, pitch) = (1280usize, 720usize, 1280usize);
-        let y: Vec<u8> = (0..pitch * h).map(|i| (i * 7 % 251) as u8).collect();
-        let uv: Vec<u8> = (0..pitch * h / 2).map(|i| (i * 13 % 241) as u8).collect();
-        let src = Nv12 { y: &y, uv: &uv, pitch, width: w, height: h, bt709: true, full_range: false };
-        let mut out = Vec::new();
-        let mut scratch = Vec::new();
-        let n = 100;
-        for (ow, oh, sigma) in [(236usize, 132usize, 2.0f32), (1280, 720, 0.0), (1024, 576, 0.0)] {
-            let t = Instant::now();
-            for _ in 0..n {
-                nv12_to_bgra(&src, ow, oh, &mut out);
-            }
-            let conv = t.elapsed() / n;
-            let t = Instant::now();
-            for _ in 0..n {
-                blur_bgra(&mut out, ow, oh, sigma, &mut scratch);
-            }
-            let blur = t.elapsed() / n;
-            let t = Instant::now();
-            let mut l = 0.0;
-            for _ in 0..n {
-                l += mean_luminance(&out);
-            }
-            let lum = t.elapsed() / n;
-            println!("{ow}x{oh}: convert {conv:?}, blur {blur:?}, luminance {lum:?} ({l})");
-        }
+    fn copy_name_follows_the_file() {
+        let dir = std::env::temp_dir().join(format!("apm-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("video 1.mp4");
+        std::fs::write(&src, b"abc").unwrap();
+        let cache = dir.join(CACHE_DIR);
+        let a = proxy_path(&src, &cache).unwrap();
+        assert_eq!(a.parent(), Some(cache.as_path()));
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("video_1-3-") && name.ends_with(".mp4"), "{name}");
+        // A different file (size) gets a different copy.
+        std::fs::write(&src, b"abcd").unwrap();
+        assert_ne!(proxy_path(&src, &cache).unwrap(), a);
+        assert!(proxy_path(&dir.join("missing.mp4"), &cache).is_none());
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("old.mp4"), b"x").unwrap();
+        forget_cache(&cache);
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

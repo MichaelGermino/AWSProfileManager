@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/apm-core", "crates/apm-ui", "crates/apm-app", "tools/apm-release"]
+members = ["crates/apm-core", "crates/apm-pixels", "crates/apm-ui", "crates/apm-app", "tools/apm-release"]
 
 [workspace.package]
 version = "2.0.0-beta.4"
@@ -36,6 +36,14 @@ strip = true
 # (its catch_unwind uses are in tests only). Costs about 10% of the exe size.
 panic = "unwind"
 
+# The background video's per-frame pixel loops (NV12 convert, blur, the 720p copy's scaler) need
+# loop vectorisation, which "s" leaves out: 4K to 720p is 5.7 ms a frame at "s", 1.0 ms at 3 without
+# LTO and 3.1 ms at 3 in this LTO build (LTO vectorises at link time, at the crate-wide "s"). They
+# run for every frame the video plays, on whatever CPU the laptop has. Only this small crate (+2.5 KB
+# of exe): all of apm-ui at 3 added 2.6 MB.
+[profile.release.package.apm-pixels]
+opt-level = 3
+
 # Day-to-day app builds: optimised (GPUI's unoptimised debug build stalls) but fast to link.
 # cargo build -p apm-app --profile fastrel
 [profile.fastrel]
@@ -45,3 +53,6 @@ codegen-units = 16
 opt-level = 1
 strip = false
 panic = "unwind"
+
+[profile.fastrel.package.apm-pixels]
+opt-level = 3
